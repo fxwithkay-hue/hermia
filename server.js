@@ -2,11 +2,13 @@ require('dotenv').config();
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const cors = require('cors');
-const { exec } = require('child_process');
 const http = require('http');
 const https = require('https');
 const path = require('path');
 const fs = require('fs');
+
+const whisperWorker = require('./whisperWorker');
+const streamCapture = require('./streamCapture');
 
 const app = express();
 app.use(cors());
@@ -43,11 +45,11 @@ function callTranslation(text, targetLang, callback) {
 }
 
 app.get('/health', (req, res) => {
-  res.json({ 
+  res.json({
     status: 'Hermia is running',
     version: '1.0.0',
     models: {
-      transcription: 'faster-whisper',
+      transcription: 'faster-whisper (persistent worker)',
       translation: 'MyMemory via hermia-translation-oldb.onrender.com'
     }
   });
@@ -62,23 +64,52 @@ app.post('/translate', (req, res) => {
   });
 });
 
-app.post('/transcribe', (req, res) => {
+app.post('/transcribe', async (req, res) => {
   const { audio, language } = req.body;
   if (!audio) return res.status(400).json({ error: 'Missing audio' });
   const audioPath = path.join(__dirname, `temp_${Date.now()}.wav`);
   fs.writeFileSync(audioPath, Buffer.from(audio, 'base64'));
-  const cmd = `venv\\Scripts\\python.exe transcribe.py "${audioPath}" "${language || 'en'}"`;
-  exec(cmd, { cwd: __dirname }, (err, stdout) => {
-    fs.unlinkSync(audioPath);
-    if (err) return res.status(500).json({ error: err.message });
-    try { res.json(JSON.parse(stdout)); }
-    catch(e) { res.status(500).json({ error: 'Parse error' }); }
-  });
+  try {
+    const result = await whisperWorker.transcribeChunk(audioPath, language || null);
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  } finally {
+    fs.unlink(audioPath, () => {});
+  }
 });
 
 wss.on('connection', (ws) => {
   console.log('Client connected');
   ws.send(JSON.stringify({ type: 'connected', message: 'Hermia ready' }));
+
+  // Per-connection stream subscription state (a socket can watch one live
+  // stream at a time — start_stream while already subscribed switches streams)
+  let activeStreamUrl = null;
+  let streamTargetLangs = [];
+
+  const streamSubscriber = {
+    onStatus: (message) => ws.readyState === ws.OPEN && ws.send(JSON.stringify({ type: 'stream_status', message })),
+    onError: (message) => ws.readyState === ws.OPEN && ws.send(JSON.stringify({ type: 'stream_error', message })),
+    onCaption: ({ text, language, latency }) => {
+      if (ws.readyState !== ws.OPEN) return;
+      ws.send(JSON.stringify({ type: 'stream_caption', text, language, latency }));
+      // Fan the transcribed line out to every language this viewer wants,
+      // reusing the same translation relay + 'translation' message shape
+      // the client already knows how to render.
+      streamTargetLangs.forEach(lang => {
+        callTranslation(text, lang, (err, result) => {
+          if (err || ws.readyState !== ws.OPEN) return;
+          ws.send(JSON.stringify({ type: 'translation', language: lang, original: text, translated: result.translated }));
+        });
+      });
+    },
+  };
+
+  function leaveActiveStream() {
+    if (activeStreamUrl) streamCapture.leaveStream(activeStreamUrl, streamSubscriber);
+    activeStreamUrl = null;
+  }
 
   ws.on('message', async (data) => {
     try {
@@ -106,20 +137,29 @@ wss.on('connection', (ws) => {
       if (msg.type === 'transcribe') {
         const audioPath = path.join(__dirname, `temp_${Date.now()}.wav`);
         fs.writeFileSync(audioPath, Buffer.from(msg.audio, 'base64'));
-        const cmd = `venv\\Scripts\\python.exe transcribe.py "${audioPath}" "${msg.language || 'en'}"`;
-        exec(cmd, { cwd: __dirname }, (err, stdout) => {
-          fs.unlinkSync(audioPath);
-          if (err) return;
-          try {
-            const result = JSON.parse(stdout);
-            ws.send(JSON.stringify({
-              type: 'caption',
-              text: result.text,
-              language: result.language,
-              latency: result.latency
-            }));
-          } catch(e) {}
-        });
+        try {
+          const result = await whisperWorker.transcribeChunk(audioPath, msg.language || null);
+          ws.send(JSON.stringify({ type: 'caption', text: result.text, language: result.language, latency: result.latency }));
+        } catch (e) {
+          ws.send(JSON.stringify({ type: 'error', message: e.message }));
+        } finally {
+          fs.unlink(audioPath, () => {});
+        }
+      }
+
+      // ── Real livestream ingestion — pulls real audio from a live URL ──
+      if (msg.type === 'start_stream') {
+        const { url, targetLangs } = msg;
+        if (!url) { ws.send(JSON.stringify({ type: 'stream_error', message: 'No URL provided' })); return; }
+        leaveActiveStream(); // switch streams cleanly if one was already active
+        activeStreamUrl = url;
+        streamTargetLangs = Array.isArray(targetLangs) ? targetLangs : [];
+        streamCapture.joinStream(url, streamSubscriber, whisperWorker.transcribeChunk);
+      }
+
+      if (msg.type === 'stop_stream') {
+        leaveActiveStream();
+        ws.send(JSON.stringify({ type: 'stream_status', message: 'Stopped' }));
       }
 
     } catch(e) {
@@ -127,8 +167,13 @@ wss.on('connection', (ws) => {
     }
   });
 
-  ws.on('close', () => console.log('Client disconnected'));
+  ws.on('close', () => {
+    leaveActiveStream();
+    console.log('Client disconnected');
+  });
 });
+
+whisperWorker.start();
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {

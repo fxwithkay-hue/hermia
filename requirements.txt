@@ -1,2 +1,14 @@
-# No heavy dependencies needed - uses LibreTranslate API
-# Standard library only (urllib, json, http.server are built into Python)
+# stream_worker.py — persistent transcription worker used by server.js
+faster-whisper==1.0.3
+
+# transcribe.py — legacy one-shot transcription script (kept for /transcribe
+# REST calls made outside the persistent worker's own use, if any remain)
+# faster-whisper already covers this; no separate deps needed.
+
+# translate_server.py — deliberately dependency-free (urllib + http.server
+# from the standard library only). Nothing to install for it.
+
+# NOTE: the streaming pipeline also needs two system binaries that pip can't
+# install — yt-dlp and ffmpeg. See Dockerfile, or on a bare VPS:
+#   pip install -U yt-dlp
+#   apt-get install -y ffmpeg
