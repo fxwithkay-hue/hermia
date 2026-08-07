@@ -102,6 +102,13 @@ body{background:#0b0f0e;color:#e8ede8;font-family:'Epilogue',sans-serif;min-heig
     </div>
   </div>
 
+  <div class="ctrl">
+    <input type="text" id="streamUrlInput" placeholder="Paste a live stream URL (e.g. YouTube Live)…"
+      style="flex:1;min-width:220px;background:#0b0f0e;border:1px solid rgba(255,255,255,0.1);border-radius:6px;padding:10px 14px;color:#e8ede8;font-family:'Epilogue',sans-serif;font-size:13px">
+    <button class="btn btn-go" id="streamBtn" onclick="startStream()">📡 Watch Stream</button>
+    <button class="btn btn-stop" id="stopStreamBtn" onclick="stopStream()" disabled>⏹ Stop</button>
+  </div>
+
   <div class="langs" id="langPills"></div>
 
   <div class="cap-box" id="capBox">
@@ -170,12 +177,15 @@ function toggleLang(code) {
 }
 
 // ── WebSocket ──
-function connectWS() {
+function connectWS(onOpen) {
   ws = new WebSocket(WS_URL);
-  ws.onopen = () => { setStatus('Connected', true); log('Hermia server connected', 'ok'); };
+  ws.onopen = () => { setStatus('Connected', true); log('Hermia server connected', 'ok'); onOpen?.(); };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
     if (msg.type === 'translation') handleTranslation(msg);
+    if (msg.type === 'stream_caption') handleStreamCaption(msg);
+    if (msg.type === 'stream_status') log(msg.message, 'info');
+    if (msg.type === 'stream_error') { log('Stream error: ' + msg.message, 'err'); stopStream(); }
   };
   ws.onclose = () => setStatus('Disconnected', false);
   ws.onerror = () => log('Cannot reach server — is node server.js running?', 'err');
@@ -252,6 +262,52 @@ function stop() {
   document.getElementById('stopBtn').disabled = true;
   document.getElementById('capBox').classList.remove('speaking');
   setStatus('Disconnected', false);
+}
+
+// ── Livestream ingestion (real yt-dlp/ffmpeg/Whisper pipeline server-side) ──
+let streaming = false;
+
+function startStream() {
+  const url = document.getElementById('streamUrlInput').value.trim();
+  if (!url) { log('Paste a stream URL first', 'err'); return; }
+  if (streaming) stopStream();
+
+  buildCards();
+  streaming = true;
+  document.getElementById('streamBtn').disabled = true;
+  document.getElementById('stopStreamBtn').disabled = false;
+  document.getElementById('capBox').classList.add('speaking');
+
+  connectWS(() => {
+    // Translation happens server-side for streams (the server already knows
+    // which languages this viewer wants and pushes 'translation' messages
+    // back as each line is transcribed) — we just declare our language set.
+    ws.send(JSON.stringify({ type: 'start_stream', url, targetLangs: [...active] }));
+  });
+}
+
+function stopStream() {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stop_stream' }));
+  if (ws) ws.close();
+  streaming = false;
+  document.getElementById('streamBtn').disabled = false;
+  document.getElementById('stopStreamBtn').disabled = true;
+  document.getElementById('capBox').classList.remove('speaking');
+  setStatus('Disconnected', false);
+}
+
+function handleStreamCaption(msg) {
+  const { text, latency } = msg;
+  if (!text) return;
+  lastFinal = text;
+  document.getElementById('capFinal').innerHTML = text + '<span class="cursor"></span>';
+  document.getElementById('capInterim').textContent = '';
+  if (latency != null) {
+    const latEl = document.getElementById('latency');
+    latEl.style.display = 'inline-block';
+    latEl.textContent = latency + 's';
+  }
+  log(`"${text}"`, 'info');
 }
 
 // ── Translation ──
